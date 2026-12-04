@@ -29,10 +29,21 @@ class CloudViewModel : ViewModel() {
 }
 
 class CloudActivity : ComponentActivity() {
+    private lateinit var repository: CloudRepository
+
+    override fun onStart() {
+        super.onStart()
+        repository.setForeground(true)
+    }
+
+    override fun onStop() {
+        repository.setForeground(false)
+        super.onStop()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val repository = ViewModelProvider(this)[CloudViewModel::class.java].repository
+        repository = ViewModelProvider(this)[CloudViewModel::class.java].repository
         setContent { SmartRoofTheme { CloudScreen(repository) { finish() } } }
     }
 }
@@ -44,7 +55,8 @@ private fun CloudScreen(repo: CloudRepository, back: () -> Unit) {
         Column(Modifier.safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             BrandBar { TextButton(onClick = back) { Text("Volver") } }
-            if (p.email == null) {
+            val operatorEmail = p.email
+            if (operatorEmail == null) {
                 var email by rememberSaveable { mutableStateOf("") }
                 var password by remember { mutableStateOf("") }
                 Heading("Acceso de operador")
@@ -54,19 +66,46 @@ private fun CloudScreen(repo: CloudRepository, back: () -> Unit) {
                 Button(onClick = { repo.login(email, password); password = "" },
                     enabled = !p.busy && email.isNotBlank() && password.isNotEmpty()) { Text("Conectar a Firebase") }
             } else {
-                Heading("Pérgola conectada")
-                Text(when { !p.connected -> "Sin conexión a Firebase"; !p.fresh -> "Esperando al ESP32"; else -> "ESP32 en línea" })
+                Heading("Control del techo")
+                val accountName = operatorEmail.substringBefore('@')
+                val operatorLabel = when {
+                    accountName.equals("operador-a", ignoreCase = true) ||
+                        accountName.startsWith("operador-a-", ignoreCase = true) -> "Operador A"
+                    accountName.equals("operador-b", ignoreCase = true) ||
+                        accountName.startsWith("operador-b-", ignoreCase = true) -> "Operador B"
+                    else -> "Operador"
+                }
+                Text(operatorLabel, style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary)
+                Text(when { !p.connected -> "Sin conexión a Firebase"; !p.fresh -> "Sin lecturas recientes del ESP32"; else -> "ESP32 en línea" })
                 val s = p.sample
                 if (s != null) {
-                    RoofPanel(s.angle, "Ángulo informado", "${s.angle}°", modeName(s.mode))
+                    RoofPanel(
+                        angle = s.angle, title = "Ángulo informado", value = "${s.angle}°",
+                        detail = modeName(s.mode),
+                        raining = p.connected && p.fresh && s.rain,
+                        temperatureC = s.temperature.takeIf { p.connected && p.fresh }
+                    )
                     Text("${s.temperature} °C  ·  ${s.lux} lx  ·  Lluvia: ${if (s.rain) "sí" else "no"}")
-                    var target by rememberSaveable { mutableIntStateOf(s.angle) }
-                    val enabled = p.connected && p.fresh && !p.busy
-                    Slider(value = target.toFloat(), onValueChange = { target = it.roundToInt() },
-                        valueRange = 0f..90f, steps = 89, enabled = enabled)
-                    Button(onClick = { repo.command(RoofMode.MANUAL,target) }, enabled = enabled) { Text("Aplicar manual · $target°") }
-                    OutlinedButton(onClick = { repo.command(RoofMode.AUTOMATIC,s.angle) }, enabled = enabled) { Text("Activar automático") }
+                } else {
+                    Text("Todavía no hay un ángulo informado por Wokwi.")
                 }
+                if (p.connected && !p.fresh) {
+                    Text("Puedes enviar órdenes. Wokwi las aplicará cuando consulte Firebase.")
+                }
+                var requestedAngle by rememberSaveable { mutableStateOf<Int?>(null) }
+                val target = requestedAngle ?: s?.angle ?: 0
+                Slider(
+                    value = target.toFloat(),
+                    onValueChange = { requestedAngle = it.roundToInt() },
+                    valueRange = 0f..90f,
+                    steps = 89,
+                    enabled = p.canSendCommand
+                )
+                Button(onClick = { repo.command(RoofMode.MANUAL, target) },
+                    enabled = p.canSendCommand) { Text("Aplicar manual · $target°") }
+                OutlinedButton(onClick = { repo.command(RoofMode.AUTOMATIC, s?.angle ?: 0) },
+                    enabled = p.canSendCommand) { Text("Activar automático") }
                 Text("Últimas lecturas", style = MaterialTheme.typography.titleMedium)
                 p.history.forEach { r ->
                     Text("${DateFormat.getDateTimeInstance().format(Date(r.timestamp))} · ${r.angle}° · ${r.temperature} °C · ${r.lux} lx · ${if (r.rain) "Lluvia" else "Seco"}")

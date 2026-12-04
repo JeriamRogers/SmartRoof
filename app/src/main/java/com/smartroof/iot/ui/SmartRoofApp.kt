@@ -73,5 +73,7 @@ internal fun BrandBar(action: @Composable () -> Unit = {}) {
 @Composable
 internal fun RoofPreview(state: RoofState) {
     RoofPanel(angle = state.angle, title = "Inclinación de las aletas",
-        value = "${state.angle}°", detail = modeName(state.mode))
+        value = "${state.angle}°", detail = modeName(state.mode),
+        raining = state.conditions?.raining == true,
+        temperatureC = state.conditions?.temperatureC)
 }

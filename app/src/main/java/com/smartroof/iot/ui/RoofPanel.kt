@@ -1,6 +1,11 @@
 package com.smartroof.iot.ui
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -11,21 +16,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.smartroof.iot.ui.theme.Aqua
 import com.smartroof.iot.ui.theme.Navy
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
 @Composable
-internal fun RoofPanel(angle: Int, title: String, value: String, detail: String) {
+internal fun RoofPanel(
+    angle: Int,
+    title: String,
+    value: String,
+    detail: String,
+    raining: Boolean = false,
+    temperatureC: Double? = null
+) {
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), color = Navy, contentColor = Color.White) {
         Column(Modifier.padding(20.dp)) {
             Text(title, style = MaterialTheme.typography.labelLarge, color = Aqua)
             Text(value, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-            PergolaDiagram(angle)
+            Box(Modifier.fillMaxWidth().height(138.dp)) {
+                PergolaDiagram(angle, Modifier.matchParentSize())
+                if (raining || (temperatureC != null && temperatureC >= HOT_TEMPERATURE_C)) {
+                    RoofWeather(raining, Modifier.matchParentSize())
+                }
+            }
             Text(detail, style = MaterialTheme.typography.labelLarge, color = Color.White)
         }
     }
@@ -33,9 +54,9 @@ internal fun RoofPanel(angle: Int, title: String, value: String, detail: String)
 
 /** Proyección oblicua. Cada lama gira sobre su eje longitudinal al cambiar el ángulo. */
 @Composable
-private fun PergolaDiagram(angle: Int) {
+private fun PergolaDiagram(angle: Int, modifier: Modifier) {
     val degrees by animateFloatAsState(angle.toFloat(), label = "Apertura")
-    Canvas(Modifier.fillMaxWidth().height(116.dp)) {
+    Canvas(modifier) {
         val scale = min(size.width / 308f, size.height / 144f)
         fun point(x: Float, depth: Float, height: Float = 0f) = Offset(
             center.x + (x + depth * 0.62f - 146f) * scale,
@@ -74,5 +95,52 @@ private fun PergolaDiagram(angle: Int) {
         drawLine(frame, point(0f, 0f), point(0f, depth), scale * 2.5f)
         drawLine(frame, point(length, 0f), point(length, depth), scale * 2.5f)
         drawLine(frame, point(0f, 0f), point(length, 0f), scale * 3f)
+    }
+}
+
+private const val HOT_TEMPERATURE_C = 30.0
+private val RainBlue = Color(0xFF93DAFF)
+private val SunGold = Color(0xFFFFCD66)
+
+@Composable
+private fun RoofWeather(raining: Boolean, modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "Clima sobre el techo")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (raining) 850 else 3200, easing = LinearEasing)
+        ),
+        label = if (raining) "Caída de gotas" else "Pulso del sol"
+    )
+    Canvas(modifier.semantics { contentDescription = if (raining) "Lluvia sobre el techo" else "Día caluroso" }) {
+        val scale = min(size.width / 308f, size.height / 144f)
+        if (raining) {
+            for (index in 0 until 13) {
+                val progress = (phase + index * 0.37f) % 1f
+                val x = center.x + (index * 19f - 112f - 12f * progress) * scale
+                val bottom = center.y + (index * 2.2f - 25f) * scale
+                val y = bottom - (1f - progress) * 45f * scale
+                val opacity = min(progress * 7f, (1f - progress) * 7f).coerceAtMost(0.85f)
+                drawLine(
+                    color = RainBlue.copy(alpha = opacity),
+                    start = Offset(x, y),
+                    end = Offset(x - 3f * scale, y + 9f * scale),
+                    strokeWidth = 2f * scale,
+                    cap = StrokeCap.Round
+                )
+            }
+        } else {
+            val pulse = (1f + cos(phase * 2f * PI.toFloat())) / 2f
+            val sunCenter = center + Offset(77f * scale, -49f * scale)
+            drawCircle(SunGold.copy(alpha = 0.10f + 0.10f * pulse), (20f + 4f * pulse) * scale, sunCenter)
+            drawCircle(SunGold, 10f * scale, sunCenter)
+            for (index in 0 until 8) {
+                val direction = index * PI / 4
+                val ray = Offset(cos(direction).toFloat(), sin(direction).toFloat()) * scale
+                drawLine(SunGold, sunCenter + ray * 14f, sunCenter + ray * (18f + 2f * pulse),
+                    strokeWidth = 2f * scale, cap = StrokeCap.Round)
+            }
+        }
     }
 }
