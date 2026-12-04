@@ -1,0 +1,76 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "roof": {
+      "state": {
+        ".read": "auth != null && root.child('roles').child(auth.uid).val() == 'operador'",
+        ".write": "auth != null && root.child('roles').child(auth.uid).val() == 'dispositivo' && newData.exists()",
+        ".validate": "newData.hasChildren(['temperatureC','illuminanceLux','raining','angle','mode','timestamp'])",
+        "temperatureC": {
+          ".validate": "newData.isNumber()"
+        },
+        "illuminanceLux": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "raining": {
+          ".validate": "newData.isBoolean()"
+        },
+        "angle": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 90"
+        },
+        "mode": {
+          ".validate": "newData.val() == 'MANUAL' || newData.val() == 'AUTOMATIC'"
+        },
+        "timestamp": {
+          ".validate": "newData.isNumber() && newData.val() <= now"
+        },
+        "$other": {
+          ".validate": false
+        }
+      },
+      "history": {
+        ".read": "auth != null && root.child('roles').child(auth.uid).val() == 'operador'",
+        "$id": {
+          ".write": "auth != null && root.child('roles').child(auth.uid).val() == 'dispositivo' && !data.exists() && newData.exists()",
+          ".validate": "newData.hasChildren(['temperatureC','illuminanceLux','raining','angle','mode','timestamp'])",
+          "temperatureC": {
+            ".validate": "newData.isNumber()"
+          },
+          "illuminanceLux": {
+            ".validate": "newData.isNumber() && newData.val() >= 0"
+          },
+          "raining": {
+            ".validate": "newData.isBoolean()"
+          },
+          "angle": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 90"
+          },
+          "mode": {
+            ".validate": "newData.val() == 'MANUAL' || newData.val() == 'AUTOMATIC'"
+          },
+          "timestamp": {
+            ".validate": "newData.isNumber() && newData.val() <= now"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      },
+      "command": {
+        ".read": "auth != null && root.child('roles').child(auth.uid).val() == 'dispositivo'",
+        ".write": "auth != null && root.child('roles').child(auth.uid).val() == 'operador' && newData.exists()",
+        ".validate": "newData.hasChildren(['mode','angle'])",
+        "mode": {
+          ".validate": "newData.val() == 'MANUAL' || newData.val() == 'AUTOMATIC'"
+        },
+        "angle": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 90"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

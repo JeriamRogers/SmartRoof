@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "author": "SmartRoof",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 90,
+      "left": 150,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-ntc-temperature-sensor",
+      "id": "temp",
+      "top": 0,
+      "left": -40,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-photoresistor-sensor",
+      "id": "light",
+      "top": 0,
+      "left": 320,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "rain",
+      "top": 235,
+      "left": -35,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-servo",
+      "id": "roof",
+      "top": 230,
+      "left": 330,
+      "attrs": {}
+    }
+  ],
+  "connections": [
+    [
+      "temp:VCC",
+      "esp:3V3",
+      "red",
+      []
+    ],
+    [
+      "temp:GND",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "temp:OUT",
+      "esp:34",
+      "green",
+      []
+    ],
+    [
+      "light:VCC",
+      "esp:3V3",
+      "red",
+      []
+    ],
+    [
+      "light:GND",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "light:AO",
+      "esp:35",
+      "orange",
+      []
+    ],
+    [
+      "rain:2",
+      "esp:27",
+      "blue",
+      []
+    ],
+    [
+      "rain:3",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "roof:V+",
+      "esp:5V",
+      "red",
+      []
+    ],
+    [
+      "roof:GND",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "roof:PWM",
+      "esp:18",
+      "purple",
+      []
+    ],
+    [
+      "esp:TX",
+      "$serialMonitor:RX",
+      "",
+      []
+    ],
+    [
+      "esp:RX",
+      "$serialMonitor:TX",
+      "",
+      []
+    ]
+  ],
+  "dependencies": {}
+}
