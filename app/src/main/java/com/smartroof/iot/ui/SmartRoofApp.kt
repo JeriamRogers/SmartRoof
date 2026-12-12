@@ -22,9 +22,7 @@ fun SmartRoofApp(model: SmartRoofViewModel) {
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.safeDrawingPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
             val alias = operator
-            if (alias == null) {
-                ScreenColumn { LoginScreen(model::signIn) }
-            } else {
+            if (alias != null) {
                 val roof by model.roof.collectAsStateWithLifecycle()
                 var destination by rememberSaveable(alias) { mutableStateOf(Destination.DASHBOARD) }
                 BackHandler(enabled = destination == Destination.CONTROL) {

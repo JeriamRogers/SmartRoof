@@ -30,6 +30,7 @@
         }
       },
       "history": {
+        ".indexOn": ["timestamp"],
         ".read": "auth != null && root.child('roles').child(auth.uid).val() == 'operador'",
         "$id": {
           ".write": "auth != null && root.child('roles').child(auth.uid).val() == 'dispositivo' && !data.exists() && newData.exists()",

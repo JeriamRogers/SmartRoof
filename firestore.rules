@@ -1,0 +1,42 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function hasRole(role) {
+      return request.auth != null
+        && get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role == role;
+    }
+
+    function validPosition(data) {
+      return data.angle is int && data.angle >= 0 && data.angle <= 90
+        && data.mode in ['MANUAL', 'AUTOMATIC'];
+    }
+
+    function validMeasurement(data) {
+      let fields = ['temperatureC', 'illuminanceLux', 'raining', 'angle', 'mode', 'timestamp'];
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields)
+        && data.temperatureC is number
+        && data.illuminanceLux is int && data.illuminanceLux >= 0
+        && data.raining is bool && data.timestamp is timestamp
+        && data.timestamp <= request.time + duration.value(30, 's')
+        && validPosition(data);
+    }
+
+    match /roof/state {
+      allow get: if hasRole('operador');
+      allow create, update: if hasRole('dispositivo') && validMeasurement(request.resource.data);
+
+      match /history/{measurementId} {
+        allow get, list: if hasRole('operador');
+        allow create: if hasRole('dispositivo') && validMeasurement(request.resource.data);
+      }
+    }
+
+    match /roof/command {
+      allow get: if hasRole('dispositivo');
+      allow create, update: if hasRole('operador')
+        && request.resource.data.keys().hasAll(['mode', 'angle'])
+        && request.resource.data.keys().hasOnly(['mode', 'angle'])
+        && validPosition(request.resource.data);
+    }
+  }
+}
