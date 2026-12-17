@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <atomic>
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <ESP32Servo.h>
@@ -17,7 +18,7 @@ constexpr unsigned long cloudIntervalMs = 3000;
 constexpr unsigned long stateHeartbeatMs = 12000;
 constexpr unsigned long historyIntervalMs = 30000; // Cambiar aquí para ajustar la frecuencia.
 constexpr unsigned long tokenUseMs = 3000000;
-constexpr size_t historyQueueSize = 24;
+constexpr size_t historyQueueSize = 240; // Dos horas a 30 s por muestra.
 constexpr size_t serialLineLimit = 3072;
 constexpr time_t earliestValidTime = 1700000000;
 const char* databaseUrl =
@@ -35,6 +36,7 @@ struct Reading {
 struct HistoryEntry {
   Reading reading;
   uint32_t sequence;
+  unsigned long capturedMs;
 };
 
 struct Command {
@@ -43,7 +45,8 @@ struct Command {
 };
 
 struct Session {
-  String apiKey, email, password, token;
+  String apiKey, email, password, token, refresh;
+  unsigned long renewAfter = tokenUseMs;
   unsigned long tokenTime = 0;
   uint32_t revision = 0;
 };
@@ -51,15 +54,18 @@ struct Session {
 Servo motor;
 Command activeCommand{true, 65};
 QueueHandle_t stateQueue, historyQueue, commandQueue;
-SemaphoreHandle_t sessionMutex;
+SemaphoreHandle_t sessionMutex, queueMutex, httpsMutex;
 Session session;
 String serialLine;
 bool serialOverflow = false;
 unsigned long lastSample, lastHistory;
 uint32_t bootIdHigh, bootIdLow, historySequence;
 
+// Prueba de contingencia: pausar solo la comunicación de esta placa.
+std::atomic<bool> paused{false};
+
 bool cloudReady() {
-  return WiFi.status() == WL_CONNECTED && time(nullptr) >= earliestValidTime;
+  return !paused.load() && WiFi.status() == WL_CONNECTED && time(nullptr) >= earliestValidTime;
 }
 
 Session readSession() {
@@ -78,12 +84,22 @@ void clearToken(const Session& current) {
 }
 
 bool usableToken(const Session& current) {
-  return current.token.length() && millis() - current.tokenTime < tokenUseMs;
+  return current.token.length() && millis() - current.tokenTime < current.renewAfter;
 }
 
+struct HttpResponse {
+  String& body;
+  String* serverDate;
+};
+
 esp_err_t collect(esp_http_client_event_t* event) {
+  auto& response = *static_cast<HttpResponse*>(event->user_data);
+  if (event->event_id == HTTP_EVENT_ON_HEADER && response.serverDate &&
+      strcasecmp(event->header_key, "Date") == 0) {
+    *response.serverDate = event->header_value;
+  }
   if (event->event_id == HTTP_EVENT_ON_DATA) {
-    auto& body = *static_cast<String*>(event->user_data);
+    auto& body = response.body;
     if (body.length() + event->data_len > 4096 ||
         !body.concat(static_cast<const char*>(event->data), event->data_len)) {
       return ESP_FAIL;
@@ -93,7 +109,8 @@ esp_err_t collect(esp_http_client_event_t* event) {
 }
 
 int request(const String& url, esp_http_client_method_t method, const String& payload,
-            String& response, const String& idToken = "") {
+            String& response, const String& idToken = "", String* serverDate = nullptr,
+            const char* contentType = "application/json") {
   response = "";
   esp_http_client_config_t config{};
   config.url = url.c_str();
@@ -105,9 +122,19 @@ int request(const String& url, esp_http_client_method_t method, const String& pa
   config.disable_auto_redirect = true;
   config.max_authorization_retries = -1;
   config.event_handler = collect;
-  config.user_data = &response;
+  HttpResponse resultData{response, serverDate};
+  config.user_data = &resultData;
+  // Solo una conexión TLS a la vez. El bucle de sensores nunca toma este mutex.
+  xSemaphoreTake(httpsMutex, portMAX_DELAY);
+  if (!cloudReady()) {
+    xSemaphoreGive(httpsMutex);
+    return -1;
+  }
   auto client = esp_http_client_init(&config);
-  if (!client) return -1;
+  if (!client) {
+    xSemaphoreGive(httpsMutex);
+    return -1;
+  }
 
   esp_http_client_set_method(client, method);
   if (idToken.length()) {
@@ -115,36 +142,69 @@ int request(const String& url, esp_http_client_method_t method, const String& pa
     esp_http_client_set_header(client, "Authorization", authorization.c_str());
   }
   if (payload.length()) {
-    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Content-Type", contentType);
     esp_http_client_set_post_field(client, payload.c_str(), payload.length());
   }
 
   const esp_err_t result = esp_http_client_perform(client);
   const int status = esp_http_client_get_status_code(client);
   esp_http_client_cleanup(client);
+  xSemaphoreGive(httpsMutex);
   // El cliente puede devolver un error interno tras recibir un HTTP 401.
   return result == ESP_OK || status == 401 ? status : -1;
 }
 
+// Firebase Secure Token usa un formulario HTTPS. Nunca se imprime la credencial.
+String formValue(const String& value) {
+  String out;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const unsigned char c = value[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
+    else {
+      char encoded[4];
+      snprintf(encoded, sizeof(encoded), "%%%02X", unsigned(c));
+      out += encoded;
+    }
+  }
+  return out;
+}
+
 bool signIn(const Session& current) {
-  JsonDocument body, result;
-  body["email"] = current.email;
-  body["password"] = current.password;
-  body["returnSecureToken"] = true;
+  const bool renewing = current.refresh.length() > 0;
+  JsonDocument result;
   String payload, response;
-  serializeJson(body, payload);
-  const int status = request(
-    "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + current.apiKey,
-    HTTP_METHOD_POST, payload, response);
-  if (status != 200 || deserializeJson(result, response) || !result["idToken"].is<String>()) {
-    Serial.printf("Firebase Auth: resultado %d.\n", status);
+  int status;
+  if (renewing) {
+    payload = "grant_type=refresh_token&refresh_token=" + formValue(current.refresh);
+    status = request("https://securetoken.googleapis.com/v1/token?key=" + current.apiKey,
+                     HTTP_METHOD_POST, payload, response, "", nullptr,
+                     "application/x-www-form-urlencoded");
+  } else {
+    JsonDocument body;
+    body["email"] = current.email;
+    body["password"] = current.password;
+    body["returnSecureToken"] = true;
+    serializeJson(body, payload);
+    status = request("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" +
+                     current.apiKey, HTTP_METHOD_POST, payload, response);
+  }
+  const char* idKey = renewing ? "id_token" : "idToken";
+  const char* refreshKey = renewing ? "refresh_token" : "refreshToken";
+  if (status != 200 || deserializeJson(result, response) ||
+      !result[idKey].is<String>() || !result[refreshKey].is<String>()) {
+    Serial.printf("Firebase Auth: HTTP %d. Se conserva la cola.\n", status);
     return false;
   }
-
+  const long seconds = result[renewing ? "expires_in" : "expiresIn"].as<long>();
   xSemaphoreTake(sessionMutex, portMAX_DELAY);
   if (session.revision == current.revision) {
-    session.token = result["idToken"].as<String>();
+    session.token = result[idKey].as<String>();
+    session.refresh = result[refreshKey].as<String>();
+    session.password = "";
+    session.email = "";
+    session.renewAfter = seconds > 300 && seconds <= 3600 ? (seconds - 300) * 1000UL : tokenUseMs;
     session.tokenTime = millis();
+    Serial.println(renewing ? "Firebase: sesion renovada." : "Firebase: sesion iniciada.");
   }
   xSemaphoreGive(sessionMutex);
   return true;
@@ -154,9 +214,9 @@ String databasePath(const char* path) {
   return String(databaseUrl) + path;
 }
 
-void readCommand(const Session& current) {
+void readCommand(const Session& current, String& serverDate) {
   String response;
-  const int status = request(databasePath("/roof/command"), HTTP_METHOD_GET, "", response, current.token);
+  const int status = request(databasePath("/roof/command"), HTTP_METHOD_GET, "", response, current.token, &serverDate);
   if (status == 401) clearToken(current);
   if (status != 200) return;
 
@@ -185,10 +245,13 @@ Reading sample() {
   return {temperature, lux, raining, angle, activeCommand.automatic, time(nullptr)};
 }
 
-String encodeReading(const Reading& reading) {
+String encodeReading(const Reading& reading, const String* serverDate = nullptr) {
   time_t capturedAt = reading.sampledAt < earliestValidTime ? time(nullptr) : reading.sampledAt;
   struct tm utc{};
-  gmtime_r(&capturedAt, &utc);
+  // El estado actual usa la hora HTTPS de Firestore. El historial conserva la hora de captura.
+  if (!serverDate || !strptime(serverDate->c_str(), "%a, %d %b %Y %H:%M:%S GMT", &utc)) {
+    gmtime_r(&capturedAt, &utc);
+  }
   char timestamp[24];
   strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
 
@@ -216,6 +279,7 @@ bool changedReading(const Reading& previous, const Reading& current) {
 void syncState(void*) {
   unsigned long lastLogin = millis() - 15000;
   unsigned long lastPublishedAt = 0;
+  unsigned long retryMs = 15000;
   Reading lastPublished{};
   bool published = false;
   uint32_t revision = 0;
@@ -225,24 +289,31 @@ void syncState(void*) {
       Session current = readSession();
       if (current.revision != revision) {
         revision = current.revision;
-        lastLogin = millis() - 15000;
+        retryMs = 15000;
+        lastLogin = millis() - retryMs;
+        published = false;
       }
-      if (!usableToken(current) && current.email.length() && millis() - lastLogin >= 15000) {
+      if (!usableToken(current) && (current.refresh.length() || current.email.length()) && millis() - lastLogin >= retryMs) {
         lastLogin = millis();
-        signIn(current);
+        retryMs = signIn(current) ? 15000UL : min(retryMs * 2, 120000UL);
         current = readSession();
       }
       if (usableToken(current)) {
-        readCommand(current);
+        String serverDate;
+        readCommand(current, serverDate);
         Reading latest;
         if (xQueuePeek(stateQueue, &latest, 0) == pdTRUE &&
             (!published || cycleStart - lastPublishedAt >= stateHeartbeatMs ||
               changedReading(lastPublished, latest))) {
           String response;
           const int status = request(databasePath("/roof/state"), HTTP_METHOD_PATCH,
-                                     encodeReading(latest), response, current.token);
+                                     encodeReading(latest, &serverDate), response, current.token);
           if (status == 401) clearToken(current);
           if (status == 200) {
+            if (!published || latest.angle != lastPublished.angle || latest.automatic != lastPublished.automatic) {
+              Serial.printf("Firestore estado confirmado: %s, %d grados.\n",
+                            latest.automatic ? "AUTOMATIC" : "MANUAL", latest.angle);
+            }
             lastPublished = latest;
             lastPublishedAt = cycleStart;
             published = true;
@@ -258,12 +329,22 @@ void syncState(void*) {
 }
 
 void syncHistory(void*) {
+  // Mantener la muestra en vuelo fuera de la cola evita sacar otra al recibir el ACK.
+  HistoryEntry entry{};
+  bool inFlight = false;
   for (;;) {
     unsigned long waitMs = 1000;
-    HistoryEntry entry;
     if (cloudReady()) {
       const Session current = readSession();
-      if (usableToken(current) && xQueuePeek(historyQueue, &entry, 0) == pdTRUE) {
+      if (usableToken(current) && !inFlight) {
+        xSemaphoreTake(queueMutex, portMAX_DELAY);
+        inFlight = xQueueReceive(historyQueue, &entry, 0) == pdTRUE;
+        xSemaphoreGive(queueMutex);
+      }
+      if (usableToken(current) && inFlight) {
+        if (entry.reading.sampledAt < earliestValidTime) {
+          entry.reading.sampledAt = time(nullptr) - (millis() - entry.capturedMs) / 1000;
+        }
         char id[32];
         snprintf(id, sizeof(id), "%08lx%08lx-%08lx", (unsigned long)bootIdHigh,
                  (unsigned long)bootIdLow, (unsigned long)entry.sequence);
@@ -274,10 +355,10 @@ void syncHistory(void*) {
           clearToken(current);
         } else if (status == 200 || status == 201 ||
                    (status == 409 && response.indexOf("ALREADY_EXISTS") >= 0)) {
-          xQueueReceive(historyQueue, &entry, 0);
-          Serial.printf("Firestore historial: HTTP %d, id %s.\n", status, id);
+          inFlight = false;
+          Serial.printf("Firestore historial: HTTP %d, id %s, pendientes %u.\n", status, id, unsigned(uxQueueMessagesWaiting(historyQueue)));
         } else if (status == 400) {
-          xQueueReceive(historyQueue, &entry, 0);
+          inFlight = false;
           Serial.println("Firestore historial: HTTP 400, muestra inválida descartada.");
         } else {
           Serial.printf("Firestore historial: HTTP %d. Se reintentará con el mismo ID.\n", status);
@@ -292,8 +373,24 @@ void syncHistory(void*) {
 
 void applySerialConfiguration(String line) {
   line.trim();
+  if (line == "OFFLINE" || line == "ONLINE") {
+    paused.store(line == "OFFLINE");
+    Serial.println(paused.load() ? "Sincronizacion pausada." : "Sincronizacion reanudada.");
+    return;
+  }
+  if (line == "RENOVAR") {
+    const Session current = readSession();
+    if (current.refresh.length()) clearToken(current);
+    else Serial.println("Esta sesion no permite renovar.");
+    return;
+  }
   Session update;
-  if (line.startsWith("TOKEN|")) {
+  if (line.startsWith("RENOVAR|")) {
+    const int split = line.indexOf('|', 8);
+    if (split <= 8 || line.length() < split + 50) return;
+    update.apiKey = line.substring(8, split);
+    update.refresh = line.substring(split + 1);
+  } else if (line.startsWith("TOKEN|")) {
     update.token = line.substring(6);
     if (update.token.length() < 100 || update.token.indexOf('.') < 0) {
       Serial.println("Token temporal incompleto.");
@@ -329,8 +426,10 @@ void setup() {
   bootIdLow = esp_random();
   commandQueue = xQueueCreate(1, sizeof(Command));
   sessionMutex = xSemaphoreCreateMutex();
+  queueMutex = xSemaphoreCreateMutex();
+  httpsMutex = xSemaphoreCreateMutex();
   serialLine.reserve(serialLineLimit);
-  if (stateQueue && historyQueue && commandQueue && sessionMutex) {
+  if (stateQueue && historyQueue && commandQueue && sessionMutex && queueMutex && httpsMutex) {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.begin("Wokwi-GUEST", "", 6);
@@ -341,7 +440,7 @@ void setup() {
   } else {
     Serial.println("Recursos insuficientes para Firebase. El control local continúa.");
   }
-  Serial.println("Entrada serial: TOKEN|token o APIKEY|correo|clave.");
+  Serial.println("Credenciales solo en RAM. Pruebas: OFFLINE, ONLINE, RENOVAR.");
   lastSample = millis() - sampleMs;
   lastHistory = millis();
 }
@@ -350,7 +449,8 @@ void loop() {
   for (int i = 0; i < 128 && Serial.available(); ++i) {
     const char character = Serial.read();
     if (character == '\n' || character == '\r') {
-      if (!serialOverflow && sessionMutex) applySerialConfiguration(serialLine);
+      if (serialOverflow) Serial.println("Entrada serial demasiado larga.");
+      else if (sessionMutex && serialLine.length()) applySerialConfiguration(serialLine);
       serialLine = "";
       serialOverflow = false;
     } else if (serialLine.length() < serialLineLimit) {
@@ -372,12 +472,20 @@ void loop() {
     if (stateQueue) xQueueOverwrite(stateQueue, &latest);
     Serial.printf("T %.1f C | %d lx | lluvia %d | %d grados\n",
                   latest.temperature, latest.lux, latest.raining, latest.angle);
-    if (now - lastHistory >= historyIntervalMs) {
+    if (historyQueue && queueMutex && now - lastHistory >= historyIntervalMs) {
+      xSemaphoreTake(queueMutex, portMAX_DELAY);
       lastHistory = now;
-      const HistoryEntry entry{latest, ++historySequence};
-      if (historyQueue && xQueueSend(historyQueue, &entry, 0) != pdTRUE) {
-        Serial.println("Cola histórica llena: se omitió la nueva muestra histórica.");
+      const HistoryEntry entry{latest, ++historySequence, now};
+      if (xQueueSend(historyQueue, &entry, 0) != pdTRUE) {
+        HistoryEntry oldest;
+        if (xQueueReceive(historyQueue, &oldest, 0) == pdTRUE) {
+          Serial.printf("Cola llena: se retiro la muestra %lu.\n", (unsigned long)oldest.sequence);
+        }
+        if (xQueueSend(historyQueue, &entry, 0) != pdTRUE) Serial.println("Error de cola.");
       }
+      xSemaphoreGive(queueMutex);
+      Serial.printf("Historial en RAM: %u/%u.\n", unsigned(uxQueueMessagesWaiting(historyQueue)),
+                    unsigned(historyQueueSize));
     }
   }
   delay(10);

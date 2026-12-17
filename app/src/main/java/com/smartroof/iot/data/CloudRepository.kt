@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+private const val TIMEOUT_NOTICE = "Sin confirmación del ESP32. La orden aún podría aplicarse."
 private const val HISTORY_LIMIT = 12L
 private const val SERVER_CHECK_MS = 15_000L
 private const val CONNECTION_TIMEOUT_MS = 20_000L
@@ -28,17 +29,46 @@ data class CloudSample(
     val mode: RoofMode, val angle: Int, val timestamp: Long
 )
 
+data class PendingRoofCommand(val mode: RoofMode, val angle: Int, val sentAt: Long, val baseline: Long?) {
+    fun matches(sample: CloudSample?) = sample != null && sample.mode == mode &&
+        (mode == RoofMode.AUTOMATIC || sample.angle == angle)
+}
+
 data class CloudPanel(
     val email: String? = null, val busy: Boolean = false,
     val connected: Boolean = false, val fresh: Boolean = false,
     val sample: CloudSample? = null, val history: List<CloudSample> = emptyList(),
+    val pendingCommand: PendingRoofCommand? = null,
     val message: String = ""
 ) {
+    fun offlineSnapshot(cached: CloudSample?, records: List<CloudSample>): CloudPanel {
+        if (email == null || connected) return this
+        return copy(sample = sample ?: cached, history = history.ifEmpty { records }, fresh = false)
+    }
+
+    val previewAngle get() = pendingCommand?.takeIf { it.mode == RoofMode.MANUAL }?.angle ?: sample?.angle
+
+    fun receive(reading: CloudSample): CloudPanel {
+        if (reading.timestamp < (sample?.timestamp ?: 0)) return this
+        // Una relectura del mismo documento no confirma una orden nueva.
+        val confirmed = !busy && pendingCommand != null && pendingCommand.matches(reading) &&
+            reading.timestamp > (pendingCommand.baseline ?: 0)
+        return copy(sample = reading,
+            message = if (message == TIMEOUT_NOTICE && sample != reading) "" else message,
+            pendingCommand = if (confirmed) null else pendingCommand)
+    }
+
+    fun checkTimeout(now: Long): CloudPanel {
+        val order = pendingCommand ?: return this
+        if (now - order.sentAt < DEVICE_TIMEOUT_MS) return this
+        return copy(busy = false, pendingCommand = null, message = TIMEOUT_NOTICE)
+    }
+
     val canSendCommand get() = email != null && connected && !busy
 }
 
 /** La telemetría refleja los documentos confirmados por Firestore. */
-class CloudRepository(private val scope: CoroutineScope) {
+class CloudRepository(private val scope: CoroutineScope, private val preferences: android.content.SharedPreferences) {
     private val auth = FirebaseAuth.getInstance()
     private val firestore = FirebaseFirestore.getInstance()
     private val roof = firestore.collection("roof")
@@ -46,6 +76,12 @@ class CloudRepository(private val scope: CoroutineScope) {
     private val listeners = mutableListOf<ListenerRegistration>()
     private val panel = MutableStateFlow(CloudPanel(email = auth.currentUser?.email))
     val state = panel.asStateFlow()
+
+    // Firestore comparte caché local entre sesiones. Solo restaurar al último UID autorizado.
+    private val cacheKey = "authorizedOperator"
+    private fun canRestore() = auth.currentUser?.uid?.let {
+        it == preferences.getString(cacheKey, null)
+    } == true
 
     private var generation = 0
     private var monitoring: Job? = null
@@ -80,6 +116,8 @@ class CloudRepository(private val scope: CoroutineScope) {
                 reportAccessError(error)
             } else if (snapshot != null && !snapshot.metadata.isFromCache) {
                 acceptState(snapshot)
+            } else if (snapshot != null && canRestore()) {
+                panel.update { it.offlineSnapshot(sample(snapshot), emptyList()) }
             }
         }
         listeners += roof.document("state").collection("history")
@@ -91,6 +129,8 @@ class CloudRepository(private val scope: CoroutineScope) {
                     reportAccessError(error)
                 } else if (snapshot != null && !snapshot.metadata.isFromCache) {
                     panel.update { it.copy(history = snapshot.documents.mapNotNull(::sample)) }
+                } else if (snapshot != null && canRestore()) {
+                    panel.update { it.offlineSnapshot(null, snapshot.documents.mapNotNull(::sample)) }
                 }
             }
         monitoring = scope.launch {
@@ -126,6 +166,7 @@ class CloudRepository(private val scope: CoroutineScope) {
     }
 
     private fun acceptState(snapshot: DocumentSnapshot) {
+        if (!canRestore()) preferences.edit().putString(cacheKey, auth.currentUser?.uid).apply()
         lastServerContact = SystemClock.elapsedRealtime()
         val reading = sample(snapshot)
         val previous = panel.value.sample
@@ -135,18 +176,15 @@ class CloudRepository(private val scope: CoroutineScope) {
         ) {
             lastDeviceUpdate = lastServerContact
         }
-        panel.update { current ->
-            if (reading != null && reading.timestamp >= (current.sample?.timestamp ?: 0)) {
-                current.copy(sample = reading)
-            } else current
-        }
+        if (reading != null) panel.update { it.receive(reading) }
         updateAvailability()
     }
 
     private fun reportAccessError(error: Exception?) {
         if ((error as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-            lastServerContact = null
-            panel.update { it.copy(message = "Firestore denegó el acceso. Verifica el rol de operador.") }
+            preferences.edit().remove(cacheKey).apply()
+            detach()
+            panel.update { CloudPanel(email = it.email, message = "Firestore denegó el acceso. Verifica el rol de operador.") }
         }
         updateAvailability()
     }
@@ -159,23 +197,27 @@ class CloudRepository(private val scope: CoroutineScope) {
         val recentlyReceived = lastDeviceUpdate?.let {
             SystemClock.elapsedRealtime() - it < DEVICE_TIMEOUT_MS
         } ?: false
-        current.copy(connected = connected,
+        current.checkTimeout(SystemClock.elapsedRealtime()).copy(connected = connected,
             fresh = recentlyReceived || (age != null && age in -5_000L..DEVICE_TIMEOUT_MS))
     }
 
     fun command(mode: RoofMode, angle: Int) {
         if (!panel.value.canSendCommand) return
-        val epoch = generation
-        panel.update { it.copy(busy = true, message = "Enviando orden…") }
-        roof.document("command").set(mapOf("mode" to mode.name, "angle" to angle.coerceIn(0, 90)))
+        val target = angle.coerceIn(0, 90)
+        val order = PendingRoofCommand(mode, target, SystemClock.elapsedRealtime(), panel.value.sample?.timestamp)
+        panel.update { it.copy(busy = true, pendingCommand = order, message = "") }
+        roof.document("command").set(mapOf("mode" to mode.name, "angle" to target))
             .addOnCompleteListener { result ->
-                if (epoch != generation) return@addOnCompleteListener
-                val message = if (result.isSuccessful) {
-                    "Orden guardada en Firestore. Wokwi la aplicará cuando la reciba."
-                } else {
-                    "No se pudo confirmar la orden. Comprueba la conexión y el rol."
+                panel.update { current ->
+                    if (current.pendingCommand !== order) current
+                    else if (result.isSuccessful) {
+                        // Esperar una publicación posterior a la escritura, incluso al repetir el ángulo.
+                        current.copy(busy = false, pendingCommand = order.copy(
+                            sentAt = SystemClock.elapsedRealtime(), baseline = current.sample?.timestamp
+                        ))
+                    } else current.copy(busy = false, pendingCommand = null,
+                        message = "No se pudo enviar la orden. Comprueba la conexión y el rol.")
                 }
-                panel.update { it.copy(busy = false, message = message) }
             }
     }
 
@@ -187,11 +229,12 @@ class CloudRepository(private val scope: CoroutineScope) {
         monitoring = null
         lastServerContact = null
         lastDeviceUpdate = null
-        panel.update { it.copy(connected = false, busy = if (it.email == null) it.busy else false) }
+        panel.update { it.copy(connected = false, fresh = false) }
     }
 
     fun logout() {
         detach()
+        preferences.edit().remove(cacheKey).apply()
         auth.signOut()
         panel.value = CloudPanel()
     }

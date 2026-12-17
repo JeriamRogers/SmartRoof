@@ -52,14 +52,14 @@ Usa únicamente las identidades ficticias y mediciones de la demostración. La p
 | Prueba | Acción | Resultado que debes mostrar |
 |---|---|---|
 | Acceso | Prueba una contraseña incorrecta y luego entra en ambos Android con sus cuentas. | El primer intento se rechaza. A y B ven el panel mediante sesiones distintas. |
-| Control entre dos Android | En A fija 45° y pulsa **Aplicar manual · 45°**. | A registra la orden. En Wokwi gira el servo. B muestra 45° en **Ángulo informado**, sin pulsar nada. |
+| Control entre dos Android | En A fija 45° y pulsa **Aplicar manual · 45°**. | A registra la orden. En Wokwi gira el servo. B muestra 45° en **Ángulo aplicado**, sin pulsar nada. |
 | Lluvia y modo automático | Desde A activa **Automático**. Luego alterna el interruptor de lluvia en Wokwi. | Wokwi detecta la lluvia y aplica 0°. Ambos Android muestran lluvia y 0°. |
 | Temperatura y luz | Cambia cada sensor en Wokwi por separado. | Los valores cambian en ambos paneles. La medición queda en el historial con hora y valores cuando se cumple el intervalo de 30 segundos. |
 | Conectividad Android | Desactiva la red de B durante unos segundos y vuelve a activarla. Mientras está desconectado, cambia una medición en Wokwi. | B informa que perdió Firebase, deshabilita las órdenes y recupera el estado y el historial al reconectarse. |
 | Conectividad ESP32 | Si el entorno permite cortar su red sin reiniciar el ESP32, interrumpe la conexión durante varias muestras y restáurala. | La app pasa a **Sin lecturas recientes del ESP32** cuando caduca el estado y al volver aparecen las muestras retenidas. Si detienes la simulación, solo estás demostrando pérdida y recuperación del enlace. |
 | Seguridad | Enseña las reglas publicadas y la evidencia de la prueba REST de roles. | Solo operador escribe órdenes, solo dispositivo publica datos, se rechazan 91° y las escrituras indebidas, y el dispositivo no puede reescribir una lectura histórica. |
 
-El microcontrolador conserva hasta 24 muestras en RAM durante un corte. Al reiniciar pierde la cola de RAM. Si se llena, omite la muestra histórica nueva. La app conserva lo que ya tenía en pantalla y sincroniza el historial mientras el panel está abierto. Si el dispositivo deja de reportar, puedes guardar la última orden en Firebase para cuando se reconecte. Los controles se bloquean si Android pierde Firebase. **Ángulo informado** es el valor que el firmware aplicó al servo simulado. La demo no incluye un sensor independiente de posición.
+El microcontrolador conserva hasta 240 muestras en RAM durante un corte. Al reiniciar pierde la cola de RAM. Si se llena, reemplaza la más antigua en espera. La app recupera la caché de la misma sesión autorizada y sincroniza el historial mientras el panel está abierto. Si el dispositivo deja de reportar, puedes guardar la última orden en Firebase para cuando se reconecte. Los controles se bloquean si Android pierde Firebase. **Ángulo aplicado** es el valor que el firmware aplicó al servo simulado. La demo no incluye un sensor independiente de posición.
 
 ## 5. Qué justificar ante el docente
 
@@ -84,3 +84,14 @@ El microcontrolador conserva hasta 24 muestras en RAM durante un corte. Al reini
 Antes de grabar haz el recorrido completo una vez. En AAI, la guía pide un archivo de texto con el enlace real al video y el enlace real al repositorio de GitHub. Abre ambos enlaces con una sesión que tenga los mismos permisos que tendrá el docente y verifica que se puedan consultar.
 
 Consulta [DATOS-IOT.md](DATOS-IOT.md) para ver el JSON, los métodos HTTP y el proceso de validación del historial.
+
+## Pruebas de contingencia · Unidad 4
+
+Usa la versión local de `wokwi/sketch.ino`. Comprueba que al arrancar aparece el mensaje de pruebas con OFFLINE, ONLINE y RENOVAR. Evita usar dos simulaciones autenticadas a la vez.
+
+1. En Android inicia sesión con red. Espera una lectura e historial. Activa el modo avión solo en el emulador, cierra y vuelve a abrir la app sin cerrar sesión. Muestra la fecha de la última lectura y los controles deshabilitados. Restablece la red y verifica que reaparecen los datos actuales.
+2. Con el ESP32 conectado envía `OFFLINE` por el monitor serial. Se pausa la sincronización de la placa, sin cortar la red del PC. Una solicitud en curso puede finalizar. Cambia la temperatura y espera 95 segundos de simulación. Muestra el contador de RAM y el control local. No reinicies la placa.
+3. Envía `ONLINE`. Verifica que disminuye el contador de pendientes. Comprueba en Firestore los ID únicos y las horas de captura de las muestras recuperadas. Los envíos pueden llegar juntos. La separación de 30 segundos corresponde a las capturas.
+4. Para comprobar desde el PC la renovación y el acceso del dispositivo sin copiar credenciales ejecuta `& .\wokwi\Copiar-Token.ps1 -VerificarRenovacion`.
+5. Para la demo pública conserva el modo temporal habitual. Solo en una placa o simulación de confianza, con cuenta exclusiva de pruebas, ejecuta `& .\wokwi\Copiar-Token.ps1 -Renovable`. Pega una vez en el monitor serial, pulsa Enter y limpia el portapapeles. La línea contiene una credencial duradera. Exclúyela de capturas, grabaciones, archivos y GitHub.
+6. Tras el primer mensaje de sesión renovada, envía `RENOVAR` sin parámetros para forzar otro intercambio sin esperar una hora. Espera el segundo mensaje y verifica una escritura posterior. Este ensayo comprueba el intercambio forzado. Para validar el temporizador deja la sesión activa durante al menos 55 minutos de simulación y observa una nueva renovación sin intervención.

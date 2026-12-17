@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.smartroof.iot.data.CloudRepository
 import com.smartroof.iot.ui.CloudScreen
 import com.smartroof.iot.ui.CloudViewModel
+import com.smartroof.iot.ui.WeatherViewModel
 import com.smartroof.iot.ui.theme.SmartRoofTheme
 
 class MainActivity : ComponentActivity() {
@@ -17,7 +18,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         repository = ViewModelProvider(this)[CloudViewModel::class.java].repository
-        setContent { SmartRoofTheme { CloudScreen(repository) } }
+        val weather = ViewModelProvider(this)[WeatherViewModel::class.java]
+        setContent { SmartRoofTheme { CloudScreen(repository, weather) } }
     }
 
     override fun onStart() {
