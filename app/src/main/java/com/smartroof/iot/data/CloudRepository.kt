@@ -23,6 +23,8 @@ private const val HISTORY_LIMIT = 12L
 private const val SERVER_CHECK_MS = 15_000L
 private const val CONNECTION_TIMEOUT_MS = 20_000L
 private const val DEVICE_TIMEOUT_MS = 45_000L
+// Wokwi puede tardar varios ciclos en confirmar una orden con la simulación ralentizada.
+private const val COMMAND_TIMEOUT_MS = 120_000L
 
 data class CloudSample(
     val temperature: Double, val lux: Int, val rain: Boolean,
@@ -60,7 +62,7 @@ data class CloudPanel(
 
     fun checkTimeout(now: Long): CloudPanel {
         val order = pendingCommand ?: return this
-        if (now - order.sentAt < DEVICE_TIMEOUT_MS) return this
+        if (now - order.sentAt < COMMAND_TIMEOUT_MS) return this
         return copy(busy = false, pendingCommand = null, message = TIMEOUT_NOTICE)
     }
 

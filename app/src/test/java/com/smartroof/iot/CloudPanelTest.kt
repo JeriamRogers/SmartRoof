@@ -39,8 +39,17 @@ class CloudPanelTest {
         assertEquals(confirmed, confirmed.receive(old))
     }
 
+    @Test fun slowDeviceCanStillConfirmAfterTelemetryGoesStale() {
+        val slow = waiting.checkTimeout(51_000)
+        assertEquals(order, slow.pendingCommand)
+        assertEquals(0, slow.previewAngle)
+        assertEquals(66, slow.sample?.angle)
+        assertNull(slow.receive(applied).pendingCommand)
+        assertEquals(order, slow.checkTimeout(120_999).pendingCommand)
+    }
+
     @Test fun timeoutRestoresReportedAngle() {
-        val expired = waiting.checkTimeout(46000)
+        val expired = waiting.checkTimeout(121_000)
         assertEquals(66, expired.previewAngle)
         assertTrue(expired.message.isNotBlank())
         assertEquals(0, expired.receive(applied).previewAngle)
