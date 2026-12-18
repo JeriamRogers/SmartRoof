@@ -75,7 +75,7 @@ internal fun CloudScreen(repo: CloudRepository, weather: WeatherViewModel) {
                                 else -> "Ángulo aplicado"
                             },
                             value = "$preview°",
-                            detail = if (pending != null) "Solicitud · ${modeName(pending.mode)}"
+                            detail = if (pending != null) "${modeName(pending.mode)} · Sincronizando…"
                                 else modeName(requireNotNull(s).mode),
                             raining = p.connected && p.fresh && s?.rain == true,
                             temperatureC = s?.temperature.takeIf { p.connected && p.fresh }
@@ -83,11 +83,7 @@ internal fun CloudScreen(repo: CloudRepository, weather: WeatherViewModel) {
                     }
                     if (pending != null) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Esperando sincronización…", style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary)
-                        if (s != null) Text("Último estado del ESP32 · ${s.angle}° · ${modeName(s.mode)}")
-                    } else if (p.connected && !p.fresh) {
-                        Text("Puedes enviar órdenes. Wokwi las aplicará cuando consulte Firebase.")
+                        if (preview == null) Text("Sincronizando…", color = MaterialTheme.colorScheme.primary)
                     }
                     if (p.message.isNotEmpty()) Text(p.message, color = MaterialTheme.colorScheme.error)
                     if (s != null) {
